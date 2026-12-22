@@ -1,9 +1,11 @@
 import io
 from datetime import datetime
 from zoneinfo import ZoneInfo
+import altair as alt
 import pandas as pd
 import requests
 import streamlit as st
+import yfinance as yf
 
 URL = "https://www.fundamentus.com.br/fii_resultado.php"
 NUM = ["Cotação", "Dividend Yield", "P/VP", "Liquidez", "Qtd de imóveis", "Vacância Média"]
@@ -46,6 +48,53 @@ def selecionar(df):
     return df[(df["Alertas"] == "") & df["P/VP"].between(0.8, 1.05)
               & df["Dividend Yield"].between(8, 15) & vaga_ok]
 
+CARTEIRA = ["KNSC11", "MXRF11", "KNRI11", "VISC11", "KNCR11", "XPLG11", "BTCI11"]
+
+def analisar(f, liq_min):
+    pontos = []
+    p, dy = f["P/VP"], f["Dividend Yield"]
+    if p > 1.05: pontos.append((False, f"Preço: P/VP {p:.2f}, caro em relação ao patrimônio"))
+    elif p < 0.8: pontos.append((False, f"Preço: P/VP {p:.2f}, desconto grande, investigue o motivo"))
+    else: pontos.append((True, f"Preço: P/VP {p:.2f}, próximo do patrimônio"))
+    if dy > 15: pontos.append((False, f"Renda: yield de {dy:.1f}%, alto demais, pode não se repetir"))
+    elif dy < 8: pontos.append((False, f"Renda: yield de {dy:.1f}%, baixo"))
+    else: pontos.append((True, f"Renda: yield de {dy:.1f}% em 12 meses"))
+    if f["Qtd de imóveis"] > 0:
+        v = f["Vacância Média"]
+        pontos.append((v <= 10, f"Vacância: {v:.1f}%"))
+    l = f["Liquidez"]
+    pontos.append((l >= liq_min, f"Liquidez: R$ {l:,.0f} por dia".replace(",", ".")))
+    return pontos
+
+def reais(v):
+    return f"R$ {v:,.2f}".translate(str.maketrans(",.", ".,"))
+
+def ler_carteira(texto):
+    """Lê 'PAPEL:cotas:preço_médio' separados por vírgula."""
+    if texto is None:
+        return {p: (0, 0.0) for p in CARTEIRA}
+    posicoes = {}
+    for item in filter(None, texto.split(",")):
+        partes = item.split(":") + ["0", "0"]
+        try:
+            posicoes[partes[0]] = (int(partes[1]), float(partes[2]))
+        except ValueError:
+            posicoes[partes[0]] = (0, 0.0)
+    return posicoes
+
+@st.cache_data(ttl=300)
+def pregao(papel):
+    h = yf.Ticker(papel + ".SA").history(period="5d", interval="15m")
+    h = h.dropna(subset=["Close"])
+    if h.empty:
+        raise ValueError("sem dados")
+    h.index = h.index.tz_convert("America/Sao_Paulo").tz_localize(None)
+    ultimo = h.index[-1].date()
+    hoje = h[h.index.date == ultimo]
+    antes = h[h.index.date < ultimo]
+    anterior = float(antes["Close"].iloc[-1]) if len(antes) else float(hoje["Open"].iloc[0])
+    return pd.DataFrame({"hora": hoje.index, "preço": hoje["Close"].values}), anterior
+
 @st.cache_data(ttl=3600)
 def buscar_fiis():
     r = requests.get(URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
@@ -61,6 +110,9 @@ def selic():
 def main():
     st.set_page_config(page_title="Radar de FIIs", page_icon="🏢", layout="wide")
     st.title("Radar de FIIs")
+    if st.button("🔄 Atualizar dados agora"):
+        st.cache_data.clear()
+        st.rerun()
     try:
         dados, hora = buscar_fiis()
         st.caption(f"Dados do Fundamentus, consultados em {hora:%d/%m/%Y %H:%M}")
@@ -90,7 +142,68 @@ def main():
     except Exception:
         st.write("Selic indisponível no momento.")
 
-    aba_top, aba_todos = st.tabs(["⭐ Melhores possibilidades", "Todos os fundos"])
+    aba_carteira, aba_top, aba_todos = st.tabs(["💼 Minha carteira", "⭐ Melhores possibilidades", "Todos os fundos"])
+    with aba_carteira:
+        notas = df.set_index("Papel")["Nota"]
+        if "carteira" not in st.session_state:
+            salvas = ler_carteira(st.query_params.get("carteira"))
+            st.session_state["carteira"] = list(salvas)
+            for p, (q, pm) in salvas.items():
+                st.session_state[f"q_{p}"], st.session_state[f"pm_{p}"] = q, pm
+        opcoes = sorted(set(dados["Papel"]) | set(st.session_state["carteira"]))
+        minha = st.multiselect("Adicionar ou remover fundos", opcoes, key="carteira",
+                               placeholder="Digite o código do fundo")
+        resumo = st.container()
+        total = custo = atual_com_custo = renda_total = 0.0
+        for papel in minha:
+            st.session_state.setdefault(f"q_{papel}", 0)
+            st.session_state.setdefault(f"pm_{papel}", 0.0)
+            linha = dados[dados["Papel"] == papel]
+            if linha.empty:
+                st.warning(f"{papel}: não encontrado nos dados.")
+                continue
+            f = linha.iloc[0]
+            try:
+                grafico, anterior = pregao(papel)
+                preco = float(grafico["preço"].iloc[-1])
+                var = (preco / anterior - 1) * 100
+            except Exception:
+                grafico, preco, var = None, float(f["Cotação"]), None
+            pontos = analisar(f, liq)
+            falhas = sum(not ok for ok, _ in pontos)
+            selo = "🟢" if falhas == 0 else "🟡" if falhas == 1 else "🔴"
+            hoje = "" if var is None else f" ({var:+.2f}%)"
+            with st.expander(f"{selo} {papel} | {reais(preco)}{hoje}"):
+                c1, c2 = st.columns(2)
+                q = c1.number_input("Cotas", min_value=0, step=1, key=f"q_{papel}")
+                pm = c2.number_input("Preço médio pago (R$)", min_value=0.0, step=0.01, key=f"pm_{papel}")
+                valor = q * preco
+                renda = valor * f["Dividend Yield"] / 100 / 12
+                total += valor
+                renda_total += renda
+                st.write(f"Valor hoje: **{reais(valor)}** | renda estimada por mês: **{reais(renda)}**")
+                if q and pm:
+                    custo += q * pm
+                    atual_com_custo += valor
+                    st.write(f"Variação desde a compra: **{reais(valor - q * pm)}** ({(preco / pm - 1) * 100:+.2f}%), sem contar rendimentos")
+                if grafico is None:
+                    st.caption("Movimento do dia indisponível. Usando a cotação do Fundamentus.")
+                else:
+                    st.caption(f"Pregão de {grafico['hora'].iloc[-1]:%d/%m, último dado às %H:%M} (Yahoo Finance, com atraso)")
+                    st.altair_chart(alt.Chart(grafico).mark_line().encode(
+                        x=alt.X("hora:T", title=None),
+                        y=alt.Y("preço:Q", title="R$", scale=alt.Scale(zero=False))), width="stretch")
+                for ok, texto in pontos:
+                    st.write(("✅ " if ok else "⚠️ ") + texto)
+        with resumo:
+            a, b = st.columns(2)
+            a.metric("Valor da carteira", reais(total))
+            b.metric("Renda estimada por mês", reais(renda_total))
+            if custo:
+                st.write(f"Desde a compra (fundos com preço médio): **{reais(atual_com_custo - custo)}**")
+        st.query_params["carteira"] = ",".join(
+            f"{p}:{st.session_state[f'q_{p}']}:{st.session_state[f'pm_{p}']:.2f}" for p in minha)
+        st.caption("Selos e renda são estimativas. A renda usa o yield dos últimos 12 meses.")
     with aba_top:
         top = selecionar(df)
         st.caption(f"{len(top)} fundos sem alertas, com P/VP de 0,80 a 1,05, yield de 8% a 15% e vacância de até 10%.")
