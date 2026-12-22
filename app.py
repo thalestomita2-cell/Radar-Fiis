@@ -150,7 +150,8 @@ def main():
             st.session_state["carteira"] = list(salvas)
             for p, (q, pm) in salvas.items():
                 st.session_state[f"q_{p}"], st.session_state[f"pm_{p}"] = q, pm
-        opcoes = sorted(set(dados["Papel"]) | set(st.session_state["carteira"]))
+        codigos = list(dados["Papel"].dropna()) + list(st.session_state["carteira"])
+        opcoes = sorted({str(p) for p in codigos})
         minha = st.multiselect("Adicionar ou remover fundos", opcoes, key="carteira",
                                placeholder="Digite o código do fundo")
         resumo = st.container()
