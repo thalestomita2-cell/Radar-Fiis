@@ -41,6 +41,11 @@ def pontuar(df, liq_min):
     df["Nota"] = (nota - 10 * df["Alertas"].str.count(";|yield|desconto|vacância|único").clip(0, 3)).clip(0, 100).round()
     return df.sort_values("Nota", ascending=False)
 
+def selecionar(df):
+    vaga_ok = (df["Qtd de imóveis"] == 0) | (df["Vacância Média"] <= 10)
+    return df[(df["Alertas"] == "") & df["P/VP"].between(0.8, 1.05)
+              & df["Dividend Yield"].between(8, 15) & vaga_ok]
+
 @st.cache_data(ttl=3600)
 def buscar_fiis():
     r = requests.get(URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
@@ -85,12 +90,27 @@ def main():
     except Exception:
         st.write("Selic indisponível no momento.")
 
-    st.subheader(f"{len(df)} fundos analisados")
-    seg = st.multiselect("Segmentos", sorted(df["Segmento"].unique()))
-    if seg: df = df[df["Segmento"].isin(seg)]
-    st.dataframe(df[["Papel", "Segmento", "Nota", "Cotação", "P/VP", "Dividend Yield", "Vacância Média", "Liquidez", "Alertas"]],
-                 hide_index=True, use_container_width=True)
-    st.caption("A nota compara cada fundo com os do mesmo segmento. É uma triagem, não uma recomendação de compra.")
+    aba_top, aba_todos = st.tabs(["⭐ Melhores possibilidades", "Todos os fundos"])
+    with aba_top:
+        top = selecionar(df)
+        st.caption(f"{len(top)} fundos sem alertas, com P/VP de 0,80 a 1,05, yield de 8% a 15% e vacância de até 10%.")
+        cols = ["Papel", "Segmento", "Nota", "P/VP", "Dividend Yield", "Vacância Média", "Liquidez"]
+        criterios = {
+            "Equilíbrio": (top.groupby("Segmento").head(2), "Nota", False),
+            "Preço": (top, "P/VP", True),
+            "Renda": (top, "Dividend Yield", False),
+            "Liquidez": (top, "Liquidez", False),
+            "Vacância": (top[top["Qtd de imóveis"] > 0], "Vacância Média", True),
+        }
+        for aba, (base, col, asc) in zip(st.tabs(list(criterios)), criterios.values()):
+            aba.dataframe(base.sort_values(col, ascending=asc).head(10)[cols], hide_index=True, width="stretch")
+    with aba_todos:
+        st.subheader(f"{len(df)} fundos analisados")
+        seg = st.multiselect("Segmentos", sorted(df["Segmento"].unique()))
+        if seg: df = df[df["Segmento"].isin(seg)]
+        st.dataframe(df[["Papel", "Segmento", "Nota", "Cotação", "P/VP", "Dividend Yield", "Vacância Média", "Liquidez", "Alertas"]],
+                     hide_index=True, width="stretch")
+        st.caption("A nota compara cada fundo com os do mesmo segmento. É uma triagem, não uma recomendação de compra.")
 
 if __name__ == "__main__":
     main()
