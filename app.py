@@ -69,8 +69,23 @@ def analisar(f, liq_min):
 def reais(v):
     return f"R$ {v:,.2f}".translate(str.maketrans(",.", ".,"))
 
+_JS = """
+export default function({ data, setStateValue }) {
+  const chave = "radar_fiis_carteira";
+  try {
+    if (data.gravar === null) setStateValue("salva", localStorage.getItem(chave) || "");
+    else localStorage.setItem(chave, data.gravar);
+  } catch (e) {
+    if (data.gravar === null) setStateValue("salva", "");
+  }
+}
+"""
+memoria = st.components.v2.component("memoria_carteira", js=_JS)
+
 def ler_carteira(texto):
     """Lê 'PAPEL:cotas:preço_médio' separados por vírgula."""
+    if texto == "-":
+        return {}
     if texto is None:
         return {p: (0, 0.0) for p in CARTEIRA}
     posicoes = {}
@@ -110,6 +125,12 @@ def selic():
 def main():
     st.set_page_config(page_title="Radar de FIIs", page_icon="🏢", layout="wide")
     st.title("Radar de FIIs")
+    if "salva" not in st.session_state:
+        r = memoria(data={"gravar": None}, key="ler_memoria", on_salva_change=lambda: None)
+        if getattr(r, "salva", None) is None:
+            st.caption("Carregando sua carteira...")
+            st.stop()
+        st.session_state["salva"] = r.salva
     if st.button("🔄 Atualizar dados agora"):
         st.cache_data.clear()
         st.rerun()
@@ -146,7 +167,7 @@ def main():
     with aba_carteira:
         notas = df.set_index("Papel")["Nota"]
         if "carteira" not in st.session_state:
-            salvas = ler_carteira(st.query_params.get("carteira"))
+            salvas = ler_carteira(st.session_state["salva"] or st.query_params.get("carteira"))
             st.session_state["carteira"] = list(salvas)
             for p, (q, pm) in salvas.items():
                 st.session_state[f"q_{p}"], st.session_state[f"pm_{p}"] = q, pm
@@ -202,8 +223,10 @@ def main():
             b.metric("Renda estimada por mês", reais(renda_total))
             if custo:
                 st.write(f"Desde a compra (fundos com preço médio): **{reais(atual_com_custo - custo)}**")
-        st.query_params["carteira"] = ",".join(
-            f"{p}:{st.session_state[f'q_{p}']}:{st.session_state[f'pm_{p}']:.2f}" for p in minha)
+        texto = ",".join(
+            f"{p}:{st.session_state[f'q_{p}']}:{st.session_state[f'pm_{p}']:.2f}" for p in minha) or "-"
+        st.query_params["carteira"] = texto
+        memoria(data={"gravar": texto}, key="gravar_memoria")
         st.caption("Selos e renda são estimativas. A renda usa o yield dos últimos 12 meses.")
     with aba_top:
         top = selecionar(df)
