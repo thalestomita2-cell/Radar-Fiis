@@ -78,7 +78,7 @@ _JS = """
 export default function({ data, setStateValue }) {
   const ler = (k) => { try { return localStorage.getItem(k) || ""; } catch (e) { return ""; } };
   if (!data.chave) {
-    setStateValue("salva", JSON.stringify([ler("radar_fiis_carteira"), ler("radar_fiis_senha")]));
+    setStateValue("salva", JSON.stringify([ler("radar_fiis_carteira"), ler("radar_fiis_senha"), ler("radar_fiis_meta")]));
   } else {
     try { localStorage.setItem(data.chave, data.valor); } catch (e) {}
   }
@@ -125,6 +125,7 @@ def trancar():
     if st.session_state.get("apagar"):
         guardar("carteira", "")
         guardar("senha", "")
+        guardar("meta", "")
     if not st.session_state["senha"]:
         st.subheader("Crie sua senha de acesso")
         formulario_senha("criar", False)
@@ -141,7 +142,7 @@ def trancar():
         st.write("Redefinir apaga também a carteira salva neste aparelho.")
         if st.checkbox("Quero apagar tudo") and st.button("Apagar e criar nova senha"):
             st.session_state.clear()
-            st.session_state.update(salva="", senha="", apagar=True)
+            st.session_state.update(salva="", senha="", meta="", apagar=True)
             st.query_params.clear()
             st.rerun()
     st.stop()
@@ -152,6 +153,82 @@ def atualizar_sozinho():
     if time.time() - st.session_state.get("ultima_carga", 0) >= 890:
         st.session_state["ultima_carga"] = time.time()
         st.rerun()
+
+@st.cache_data(ttl=21600)
+def rendimentos(papel):
+    d = yf.Ticker(papel + ".SA").dividends
+    if d.empty:
+        raise ValueError("sem dados")
+    d.index = d.index.tz_localize(None)
+    d = d[d.index > pd.Timestamp.now() - pd.DateOffset(months=12)]
+    return pd.DataFrame({"mês": d.index.strftime("%Y-%m"), "R$ por cota": d.values}).groupby("mês", as_index=False).sum()
+
+def aporte_necessario(alvo, atual, taxa, meses):
+    """Aporte mensal para chegar ao patrimônio alvo, reinvestindo os rendimentos."""
+    fator = (1 + taxa) ** meses
+    return max(0.0, (alvo - atual * fator) * taxa / (fator - 1))
+
+def aba_de_historico(codigos, minha):
+    papel = st.selectbox("Fundo", list(minha) + [c for c in codigos if c not in minha], key="hist")
+    try:
+        h = rendimentos(papel)
+    except Exception:
+        st.warning("Histórico indisponível para este fundo no momento.")
+        return
+    if h.empty:
+        st.info("Nenhum rendimento nos últimos 12 meses.")
+        return
+    st.bar_chart(h, x="mês", y="R$ por cota")
+    ultimo, media = h["R$ por cota"].iloc[-1], h["R$ por cota"].mean()
+    st.write(f"Último mês com pagamento: R$ {ultimo:.2f} | média do período: R$ {media:.2f}")
+    if ultimo < media * 0.9:
+        st.warning("O último rendimento ficou mais de 10% abaixo da média.")
+    st.caption("Fonte: Yahoo Finance. Confira no informe do fundo; amortizações podem aparecer junto.")
+
+def aba_de_comparacao(dados, codigos, minha):
+    escolha = st.multiselect("Escolha 2 ou 3 fundos", codigos, default=[p for p in minha if p in codigos][:2],
+                             max_selections=3, key="comparar")
+    if len(escolha) < 2:
+        st.info("Selecione pelo menos dois fundos.")
+        return
+    cols = ["Segmento", "Cotação", "P/VP", "Dividend Yield", "Vacância Média", "Qtd de imóveis", "Liquidez"]
+    t = dados.drop_duplicates("Papel").set_index("Papel").loc[escolha, cols]
+    st.dataframe(t.astype(str).T, width="stretch")
+    st.caption("Compare de preferência fundos do mesmo segmento.")
+
+def aba_de_meta(total, renda, mostrar, mediana_dy):
+    ano = datetime.now().year + 1
+    st.subheader(f"Plano para {ano}")
+    try:
+        salvo = float(st.session_state.get("meta") or 0)
+    except ValueError:
+        salvo = 0.0
+    alvo = st.number_input("Renda mensal que quero ter (R$)", min_value=0.0, value=salvo, step=50.0, key="meta_renda")
+    st.session_state["meta"] = str(alvo)
+    guardar("meta", str(alvo))
+    padrao = renda * 12 / total * 100 if total else mediana_dy
+    dy = st.slider("Rendimento anual considerado (%)", 6.0, 16.0, float(round(min(max(padrao, 6), 16), 1)), 0.1)
+    meses = st.slider("Prazo em meses", 6, 120, 12)
+    if not alvo:
+        st.info("Informe a renda desejada para ver o plano.")
+        return
+    taxa = dy / 100 / 12
+    patrimonio = alvo / taxa
+    aporte = aporte_necessario(patrimonio, total, taxa, meses)
+    def v(x):
+        return reais(x) if mostrar else "R$ •••••"
+    a, b = st.columns(2)
+    a.metric("Patrimônio necessário", v(patrimonio))
+    b.metric("Aporte por mês", v(aporte))
+    st.progress(min(renda / alvo, 1.0), text=f"Renda atual estimada: {v(renda)} de {v(alvo)}")
+    marcos, saldo = [], total
+    for m in range(1, meses + 1):
+        saldo = saldo * (1 + taxa) + aporte
+        if m % 3 == 0 or m == meses:
+            marcos.append({"Mês": m, "Patrimônio": v(saldo), "Renda mensal": v(saldo * taxa)})
+    st.write("**Marcos para acompanhar**")
+    st.dataframe(pd.DataFrame(marcos), hide_index=True, width="stretch")
+    st.caption("Simulação: supõe preço e rendimento constantes e reinvestimento de tudo. Na prática eles variam.")
 
 def ler_carteira(texto):
     """Lê 'PAPEL:cotas:preço_médio' separados por vírgula."""
@@ -201,7 +278,7 @@ def main():
         if getattr(r, "salva", None) is None:
             st.caption("Carregando...")
             st.stop()
-        st.session_state["salva"], st.session_state["senha"] = json.loads(r.salva)
+        st.session_state["salva"], st.session_state["senha"], st.session_state["meta"] = json.loads(r.salva)
     trancar()
     st.session_state["ultima_carga"] = time.time()
     atualizar_sozinho()
@@ -243,7 +320,8 @@ def main():
     except Exception:
         st.write("Selic indisponível no momento.")
 
-    aba_carteira, aba_top, aba_todos = st.tabs(["💼 Minha carteira", "⭐ Melhores possibilidades", "Todos os fundos"])
+    aba_carteira, aba_meta, aba_hist, aba_comp, aba_top, aba_todos = st.tabs(
+        ["💼 Minha carteira", "🎯 Meta", "📈 Histórico", "⚖️ Comparar", "⭐ Melhores possibilidades", "Todos os fundos"])
     with aba_carteira:
         notas = df.set_index("Papel")["Nota"]
         if "carteira" not in st.session_state:
@@ -332,6 +410,13 @@ def main():
         st.session_state["salva"] = texto
         st.query_params.clear()  # posições não ficam no endereço
         st.caption("Selos e renda são estimativas. A renda usa o yield dos últimos 12 meses.")
+    codigos = sorted({str(p) for p in dados["Papel"].dropna()})
+    with aba_meta:
+        aba_de_meta(total, renda_total, mostrar, dy)
+    with aba_hist:
+        aba_de_historico(codigos, [p for p in minha if p in codigos])
+    with aba_comp:
+        aba_de_comparacao(dados, codigos, minha)
     with aba_top:
         top = selecionar(df)
         st.caption(f"{len(top)} fundos sem alertas, com P/VP de 0,80 a 1,05, yield de 8% a 15% e vacância de até 10%.")
