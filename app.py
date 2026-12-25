@@ -1,4 +1,9 @@
+import hashlib
+import hmac
 import io
+import json
+import secrets
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import altair as alt
@@ -71,16 +76,82 @@ def reais(v):
 
 _JS = """
 export default function({ data, setStateValue }) {
-  const chave = "radar_fiis_carteira";
-  try {
-    if (data.gravar === null) setStateValue("salva", localStorage.getItem(chave) || "");
-    else localStorage.setItem(chave, data.gravar);
-  } catch (e) {
-    if (data.gravar === null) setStateValue("salva", "");
+  const ler = (k) => { try { return localStorage.getItem(k) || ""; } catch (e) { return ""; } };
+  if (!data.chave) {
+    setStateValue("salva", JSON.stringify([ler("radar_fiis_carteira"), ler("radar_fiis_senha")]));
+  } else {
+    try { localStorage.setItem(data.chave, data.valor); } catch (e) {}
   }
 }
 """
 memoria = st.components.v2.component("memoria_carteira", js=_JS)
+
+def guardar(chave, valor):
+    memoria(data={"chave": "radar_fiis_" + chave, "valor": valor}, key="gravar_" + chave)
+
+def criar_hash(senha, sal=None):
+    sal = sal or secrets.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", senha.encode(), bytes.fromhex(sal), 200_000)
+    return f"{sal}${h.hex()}"
+
+def confere(senha, salvo):
+    try:
+        return hmac.compare_digest(criar_hash(senha, salvo.split("$")[0]), salvo)
+    except ValueError:
+        return False
+
+def formulario_senha(nome, pedir_atual):
+    with st.form(nome, clear_on_submit=True):
+        atual = st.text_input("Senha atual", type="password") if pedir_atual else ""
+        nova = st.text_input("Nova senha (mínimo 6 caracteres)", type="password")
+        repetida = st.text_input("Repita a nova senha", type="password")
+        if st.form_submit_button("Salvar senha"):
+            if pedir_atual and not confere(atual, st.session_state["senha"]):
+                st.error("Senha atual incorreta.")
+            elif len(nova) < 6:
+                st.error("Use pelo menos 6 caracteres.")
+            elif nova != repetida:
+                st.error("As senhas não são iguais.")
+            else:
+                st.session_state["senha"] = criar_hash(nova)
+                st.session_state["liberado"] = True
+                st.session_state.pop("apagar", None)
+                st.rerun()
+
+def trancar():
+    """Mostra só a tela de senha até o acesso ser liberado."""
+    if st.session_state.get("liberado"):
+        return
+    if st.session_state.get("apagar"):
+        guardar("carteira", "")
+        guardar("senha", "")
+    if not st.session_state["senha"]:
+        st.subheader("Crie sua senha de acesso")
+        formulario_senha("criar", False)
+        st.stop()
+    with st.form("entrar", clear_on_submit=True):
+        senha = st.text_input("Senha", type="password")
+        if st.form_submit_button("Entrar"):
+            if confere(senha, st.session_state["senha"]):
+                st.session_state["liberado"] = True
+                st.rerun()
+            time.sleep(2)
+            st.error("Senha incorreta.")
+    with st.expander("Esqueci a senha"):
+        st.write("Redefinir apaga também a carteira salva neste aparelho.")
+        if st.checkbox("Quero apagar tudo") and st.button("Apagar e criar nova senha"):
+            st.session_state.clear()
+            st.session_state.update(salva="", senha="", apagar=True)
+            st.query_params.clear()
+            st.rerun()
+    st.stop()
+
+@st.fragment(run_every=900)
+def atualizar_sozinho():
+    """Recarrega a tela a cada 15 minutos enquanto o app estiver aberto."""
+    if time.time() - st.session_state.get("ultima_carga", 0) >= 890:
+        st.session_state["ultima_carga"] = time.time()
+        st.rerun()
 
 def ler_carteira(texto):
     """Lê 'PAPEL:cotas:preço_médio' separados por vírgula."""
@@ -126,11 +197,20 @@ def main():
     st.set_page_config(page_title="Radar de FIIs", page_icon="🏢", layout="wide")
     st.title("Radar de FIIs")
     if "salva" not in st.session_state:
-        r = memoria(data={"gravar": None}, key="ler_memoria", on_salva_change=lambda: None)
+        r = memoria(data={"chave": None}, key="ler_memoria", on_salva_change=lambda: None)
         if getattr(r, "salva", None) is None:
-            st.caption("Carregando sua carteira...")
+            st.caption("Carregando...")
             st.stop()
-        st.session_state["salva"] = r.salva
+        st.session_state["salva"], st.session_state["senha"] = json.loads(r.salva)
+    trancar()
+    st.session_state["ultima_carga"] = time.time()
+    atualizar_sozinho()
+    guardar("senha", st.session_state["senha"])
+    with st.expander("🔒 Segurança"):
+        if st.button("Bloquear agora"):
+            st.session_state["liberado"] = False
+            st.rerun()
+        formulario_senha("trocar", True)
     if st.button("🔄 Atualizar dados agora"):
         st.cache_data.clear()
         st.rerun()
@@ -175,6 +255,14 @@ def main():
         opcoes = sorted({str(p) for p in codigos})
         minha = st.multiselect("Adicionar ou remover fundos", opcoes, key="carteira",
                                placeholder="Digite o código do fundo")
+        mostrar = st.toggle("👁 Mostrar valores e cotas", value=True, key="mostrar")
+        def valor_rs(v):
+            return reais(v) if mostrar else "R$ •••••"
+        # mantém o que foi digitado mesmo com os campos ocultos
+        for k in list(st.session_state):
+            if str(k).startswith(("q_", "pm_")):
+                st.session_state[k] = st.session_state[k]
+        perdas, aprovados = [], []
         resumo = st.container()
         total = custo = atual_com_custo = renda_total = 0.0
         for papel in minha:
@@ -196,18 +284,24 @@ def main():
             selo = "🟢" if falhas == 0 else "🟡" if falhas == 1 else "🔴"
             hoje = "" if var is None else f" ({var:+.2f}%)"
             with st.expander(f"{selo} {papel} | {reais(preco)}{hoje}"):
-                c1, c2 = st.columns(2)
-                q = c1.number_input("Cotas", min_value=0, step=1, key=f"q_{papel}")
-                pm = c2.number_input("Preço médio pago (R$)", min_value=0.0, step=0.01, key=f"pm_{papel}")
+                if mostrar:
+                    c1, c2 = st.columns(2)
+                    c1.number_input("Cotas", min_value=0, step=1, key=f"q_{papel}")
+                    c2.number_input("Preço médio pago (R$)", min_value=0.0, step=0.01, key=f"pm_{papel}")
+                q, pm = st.session_state[f"q_{papel}"], st.session_state[f"pm_{papel}"]
+                if falhas == 0:
+                    aprovados.append(papel)
+                if q and pm and preco < pm:
+                    perdas.append((papel, (preco / pm - 1) * 100, q * (preco - pm)))
                 valor = q * preco
                 renda = valor * f["Dividend Yield"] / 100 / 12
                 total += valor
                 renda_total += renda
-                st.write(f"Valor hoje: **{reais(valor)}** | renda estimada por mês: **{reais(renda)}**")
+                st.write(f"Valor hoje: **{valor_rs(valor)}** | renda estimada por mês: **{valor_rs(renda)}**")
                 if q and pm:
                     custo += q * pm
                     atual_com_custo += valor
-                    st.write(f"Variação desde a compra: **{reais(valor - q * pm)}** ({(preco / pm - 1) * 100:+.2f}%), sem contar rendimentos")
+                    st.write(f"Variação desde a compra: **{valor_rs(valor - q * pm)}** ({(preco / pm - 1) * 100:+.2f}%), sem contar rendimentos")
                 if grafico is None:
                     st.caption("Movimento do dia indisponível. Usando a cotação do Fundamentus.")
                 else:
@@ -219,14 +313,24 @@ def main():
                     st.write(("✅ " if ok else "⚠️ ") + texto)
         with resumo:
             a, b = st.columns(2)
-            a.metric("Valor da carteira", reais(total))
-            b.metric("Renda estimada por mês", reais(renda_total))
+            a.metric("Valor da carteira", valor_rs(total))
+            b.metric("Renda estimada por mês", valor_rs(renda_total))
             if custo:
-                st.write(f"Desde a compra (fundos com preço médio): **{reais(atual_com_custo - custo)}**")
+                st.write(f"Desde a compra (fundos com preço médio): **{valor_rs(atual_com_custo - custo)}**")
+            if perdas:
+                st.error("**Abaixo do preço que você pagou**\n\n" + "\n".join(
+                    f"- {p}: {pct:.2f}% ({valor_rs(v)})" for p, pct, v in perdas))
+            if aprovados:
+                st.success("**Da carteira, passam nos critérios de compra:** " + ", ".join(aprovados))
+            fora = selecionar(df)
+            fora = fora[~fora["Papel"].isin(minha)].head(3)["Papel"]
+            if len(fora):
+                st.info("**Fora da carteira, para estudar:** " + ", ".join(fora))
         texto = ",".join(
             f"{p}:{st.session_state[f'q_{p}']}:{st.session_state[f'pm_{p}']:.2f}" for p in minha) or "-"
-        st.query_params["carteira"] = texto
-        memoria(data={"gravar": texto}, key="gravar_memoria")
+        guardar("carteira", texto)
+        st.session_state["salva"] = texto
+        st.query_params.clear()  # posições não ficam no endereço
         st.caption("Selos e renda são estimativas. A renda usa o yield dos últimos 12 meses.")
     with aba_top:
         top = selecionar(df)
