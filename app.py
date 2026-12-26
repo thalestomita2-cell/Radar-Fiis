@@ -78,7 +78,7 @@ _JS = """
 export default function({ data, setStateValue }) {
   const ler = (k) => { try { return localStorage.getItem(k) || ""; } catch (e) { return ""; } };
   if (!data.chave) {
-    setStateValue("salva", JSON.stringify([ler("radar_fiis_carteira"), ler("radar_fiis_senha"), ler("radar_fiis_meta")]));
+    setStateValue("salva", JSON.stringify([ler("radar_fiis_carteira"), ler("radar_fiis_senha"), ler("radar_fiis_meta"), ler("radar_fiis_orcamento")]));
   } else {
     try { localStorage.setItem(data.chave, data.valor); } catch (e) {}
   }
@@ -126,6 +126,7 @@ def trancar():
         guardar("carteira", "")
         guardar("senha", "")
         guardar("meta", "")
+        guardar("orcamento", "")
     if not st.session_state["senha"]:
         st.subheader("Crie sua senha de acesso")
         formulario_senha("criar", False)
@@ -142,7 +143,7 @@ def trancar():
         st.write("Redefinir apaga também a carteira salva neste aparelho.")
         if st.checkbox("Quero apagar tudo") and st.button("Apagar e criar nova senha"):
             st.session_state.clear()
-            st.session_state.update(salva="", senha="", meta="", apagar=True)
+            st.session_state.update(salva="", senha="", meta="", orcamento="", apagar=True)
             st.query_params.clear()
             st.rerun()
     st.stop()
@@ -230,6 +231,56 @@ def aba_de_meta(total, renda, mostrar, mediana_dy):
     st.dataframe(pd.DataFrame(marcos), hide_index=True, width="stretch")
     st.caption("Simulação: supõe preço e rendimento constantes e reinvestimento de tudo. Na prática eles variam.")
 
+def aba_de_gastos(total, renda, mostrar, mediana_dy):
+    st.subheader("Orçamento do mês")
+    if not mostrar:
+        st.info("Ative 'Mostrar valores e cotas' na aba Carteira para ver o orçamento.")
+        return
+    try:
+        salvo = json.loads(st.session_state.get("orcamento") or "{}")
+    except ValueError:
+        salvo = {}
+    def campo(nome, rotulo):
+        return st.number_input(rotulo, min_value=0.0, step=50.0, value=float(salvo.get(nome, 0)), key="orc_" + nome)
+    dados = {"salario": campo("salario", "Quanto ganho por mês (R$)")}
+    nomes = {"moradia": "Moradia e contas", "comida": "Comida", "transporte": "Transporte",
+             "diversao": "Diversão", "outros": "Outros gastos"}
+    for nome, rotulo in nomes.items():
+        dados[nome] = campo(nome, rotulo + " (R$)")
+    st.session_state["orcamento"] = json.dumps(dados)
+    guardar("orcamento", st.session_state["orcamento"])
+    salario = dados["salario"]
+    if not salario:
+        st.info("Informe quanto você ganha por mês para ver o plano.")
+        return
+    gastos = sum(dados[n] for n in nomes)
+    sobra = salario - gastos
+    a, b = st.columns(2)
+    a.metric("Total de gastos", reais(gastos))
+    b.metric("Sobra no mês", reais(sobra))
+    st.bar_chart(pd.DataFrame({"Gasto": list(nomes.values()), "R$": [dados[n] for n in nomes]}), x="Gasto", y="R$")
+    if sobra <= 0:
+        st.error("Os gastos estão iguais ou maiores que a renda. Ajuste o orçamento antes de investir.")
+        return
+    pct = st.slider("Quanto da sobra vai para investimentos (%)", 0, 100, 70, 5)
+    aporte = sobra * pct / 100
+    st.write(f"Investir por mês: **{reais(aporte)}** | guardar para imprevistos: **{reais(sobra - aporte)}**")
+    alvo = float(st.session_state.get("meta") or 0)
+    if not alvo:
+        st.info("Defina sua renda desejada na aba Meta para ver em quanto tempo chega lá.")
+        return
+    dy = min(max(renda * 12 / total * 100 if total else mediana_dy, 6), 16)
+    taxa, saldo, meses = dy / 100 / 12, total, 0
+    while saldo * taxa < alvo and meses < 600:
+        saldo, meses = saldo * (1 + taxa) + aporte, meses + 1
+    if meses >= 600:
+        st.warning("Neste ritmo a meta levaria mais de 50 anos.")
+    else:
+        st.success(f"Meta de {reais(alvo)} por mês em cerca de {meses // 12} anos e {meses % 12} meses.")
+    precisa = aporte_necessario(alvo / taxa, total, taxa, 12)
+    st.write(f"Para chegar em 12 meses seriam **{reais(precisa)}** por mês.")
+    st.caption(f"Considera {dy:.1f}% ao ano, constante, com reinvestimento. É uma simulação.")
+
 def ler_carteira(texto):
     """Lê 'PAPEL:cotas:preço_médio' separados por vírgula."""
     if texto == "-":
@@ -272,13 +323,29 @@ def selic():
 
 def main():
     st.set_page_config(page_title="Radar de FIIs", page_icon="🏢", layout="wide")
+    st.markdown("""<style>
+    .st-key-menu [role="tablist"] { flex-direction: column; align-items: stretch; gap: .5rem;
+        width: 6.5rem; height: auto; overflow: visible; position: sticky; top: 4rem; align-self: flex-start; }
+    .st-key-menu [role="tab"] { height: auto; padding: .6rem .2rem; justify-content: center; border-radius: .6rem; }
+    .st-key-menu [role="tab"] p { white-space: pre-line; text-align: center; font-size: .8rem; }
+    .st-key-menu [role="tab"] p::first-line { font-size: 1.6rem; }
+    .st-key-menu [role="tab"][aria-selected="true"] { background: rgba(255,75,75,.15); }
+    .st-key-menu [data-testid="stTabs"] > div { display: flex; flex-direction: row; gap: 1rem; align-items: flex-start; }
+    .st-key-menu [role="tabpanel"] { flex: 1; min-width: 0; }
+    .st-key-menu [data-baseweb="tab-highlight"], .st-key-menu [data-baseweb="tab-border"],
+    .st-key-menu .react-aria-SelectionIndicator { display: none; }
+    .st-key-menu [role="tabpanel"] [role="tablist"] { flex-direction: row; width: auto; position: static; overflow-x: auto; }
+    .st-key-menu [role="tabpanel"] [data-testid="stTabs"] > div { display: block; }
+    .st-key-menu [role="tabpanel"] [role="tab"] p { white-space: nowrap; }
+    .st-key-menu [role="tabpanel"] [role="tab"] p::first-line { font-size: .9rem; }
+    </style>""", unsafe_allow_html=True)
     st.title("Radar de FIIs")
     if "salva" not in st.session_state:
         r = memoria(data={"chave": None}, key="ler_memoria", on_salva_change=lambda: None)
         if getattr(r, "salva", None) is None:
             st.caption("Carregando...")
             st.stop()
-        st.session_state["salva"], st.session_state["senha"], st.session_state["meta"] = json.loads(r.salva)
+        st.session_state["salva"], st.session_state["senha"], st.session_state["meta"], st.session_state["orcamento"] = json.loads(r.salva)
     trancar()
     st.session_state["ultima_carga"] = time.time()
     atualizar_sozinho()
@@ -320,8 +387,9 @@ def main():
     except Exception:
         st.write("Selic indisponível no momento.")
 
-    aba_carteira, aba_meta, aba_hist, aba_comp, aba_top, aba_todos = st.tabs(
-        ["💼 Minha carteira", "🎯 Meta", "📈 Histórico", "⚖️ Comparar", "⭐ Melhores possibilidades", "Todos os fundos"])
+    menu = st.container(key="menu")
+    aba_carteira, aba_meta, aba_hist, aba_comp, aba_gastos, aba_top, aba_todos = menu.tabs(
+        ["💼  \nCarteira", "🎯  \nMeta", "📈  \nHistórico", "⚖️  \nComparar", "💰  \nGastos", "⭐  \nMelhores", "📋  \nTodos"])
     with aba_carteira:
         notas = df.set_index("Papel")["Nota"]
         if "carteira" not in st.session_state:
@@ -417,6 +485,8 @@ def main():
         aba_de_historico(codigos, [p for p in minha if p in codigos])
     with aba_comp:
         aba_de_comparacao(dados, codigos, minha)
+    with aba_gastos:
+        aba_de_gastos(total, renda_total, mostrar, dy)
     with aba_top:
         top = selecionar(df)
         st.caption(f"{len(top)} fundos sem alertas, com P/VP de 0,80 a 1,05, yield de 8% a 15% e vacância de até 10%.")
